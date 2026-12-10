@@ -9,7 +9,7 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from database import db, write
 from models.student import SELECT, student, validate, save_profile, PROFILE_LIMITS
-from services.attendance import history, record, stats
+from services.attendance import history, record, stats, clock_time
 from config import valid_password
 from services.detection import face_crop
 from services.recognition import match
@@ -59,7 +59,7 @@ def change_password():
 def students():
     rows = [dict(row) for row in db().execute(SELECT + ' ORDER BY s.name')]
     days = {r[0] for r in db().execute('SELECT DISTINCT day FROM attendance')} | {date.today().isoformat()}
-    totals = dict(db().execute('SELECT student_id,count(*) FROM attendance GROUP BY student_id'))
+    totals = dict(db().execute('SELECT student_id,count(DISTINCT day) FROM attendance GROUP BY student_id'))
     for row in rows:
         row['rate'] = round(100 * totals.get(row['id'], 0) / max(1,sum(d >= row['joined'] for d in days)), 1)
         row['samples'] = len(list((folder('dataset') / str(row['id'])).glob('*.png')))
@@ -69,12 +69,47 @@ def students():
 @api.post('/students')
 def create_student():
     data = body()
-    with write() as conn:
-        sid = conn.execute('INSERT INTO students(name,roll,department,semester,email,joined) VALUES(?,?,?,?,?,?)',
-                           (*validate(data), date.today().isoformat())).lastrowid
-        save_profile(sid, data)
-        consent(sid, data.get('consent', False))
+    with write():
+        sid = insert_student(data)
     return student(sid), 201
+
+
+def insert_student(data):
+    sid = db().execute('INSERT INTO students(name,roll,department,semester,email,joined) VALUES(?,?,?,?,?,?)',
+                       (*validate(data), date.today().isoformat())).lastrowid
+    save_profile(sid, data)
+    consent(sid, data.get('consent', False))
+    return sid
+
+
+@api.post('/students/import')
+def import_students():
+    from services.roster_import import read_roster
+    entries = read_roster(request.files.get('file'))
+    with write():
+        for row, data in entries:
+            try:
+                insert_student(data)
+            except sqlite3.IntegrityError:
+                raise BadRequest(f'Row {row}: duplicate roll number. No students imported.')
+            except BadRequest as error:
+                raise BadRequest(f'Row {row}: {error.description} No students imported.')
+    return dict(imported=len(entries)), 201
+
+
+@api.post('/classes')
+def create_class():
+    data = body()
+    name = data.get('name')
+    if not isinstance(name,str) or not 1 <= len(name.strip()) <= 100:
+        raise BadRequest('Enter a class name of 1 to 100 characters.')
+    start = clock_time(data.get('start_time'))
+    with write() as conn:
+        try:
+            cid = conn.execute('INSERT INTO classes(name,start_time) VALUES(?,?)',(name.strip(),start)).lastrowid
+        except sqlite3.IntegrityError:
+            raise BadRequest('A class with that name already exists.')
+    return dict(id=cid, name=name.strip(), start_time=start), 201
 
 
 @api.patch('/students/<int:sid>')
@@ -132,8 +167,8 @@ def recognize():
         s = match(face)
         if s is None:
             return dict(matched=False)
-        added = record(s['id'], date.today().isoformat(), 'Face scan')
-        return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added)
+        added, arrival = record(s['id'], date.today().isoformat(), 'Face scan', request.args.get('class_id',1))
+        return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added, arrival=arrival)
 
 
 @api.get('/attendance')
@@ -147,8 +182,9 @@ def manual():
     if type(data.get('student_id')) is not int:
         raise BadRequest("Select a student.")
     with write():
-        added = record(data['student_id'], data.get('date',date.today().isoformat()), 'Manual')
-    return dict(recorded=added), 201 if added else 200
+        added, arrival = record(data['student_id'], data.get('date',date.today().isoformat()), 'Manual',
+                                data.get('class_id',1), data.get('time'))
+    return dict(recorded=added, arrival=arrival), 201 if added else 200
 
 
 @api.delete('/attendance/<int:aid>')
@@ -168,10 +204,10 @@ def dashboard():
 def download(fmt):
     if fmt not in ('csv','xlsx'):
         raise BadRequest("Choose csv or xlsx.")
-    fields = ['name','roll','department','semester','day','time','method']
+    fields = ['name','roll','department','semester','day','time','method','class_name','arrival']
     frame = pd.DataFrame(history(request.args), columns=fields)
     # Neutralize spreadsheet formulas in user-controlled text.
-    for col in ['name','roll','department']:
+    for col in ['name','roll','department','class_name']:
         frame[col] = frame[col].map(lambda v: "'" + v if v.lstrip().startswith(('=', '+', '-', '@')) or v.startswith(('\r','\n','\t')) else v)
     out = BytesIO()
     if fmt == 'csv':

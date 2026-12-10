@@ -10,7 +10,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from config import settings, valid_password
-from database import SCHEMA, close, db, write
+from database import initialize, close, db, write
 from routes.api import api
 from services.demo import seed
 
@@ -40,7 +40,7 @@ def create_app(overrides=None):
     app.teardown_appcontext(close)
     app.register_blueprint(api)
     with app.app_context():
-        db().executescript(SCHEMA)
+        initialize()
         if app.config['DEMO']:
             seed()
 

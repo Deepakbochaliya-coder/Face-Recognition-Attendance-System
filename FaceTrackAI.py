@@ -16,6 +16,64 @@ import zlib
 
 # Editable application sources and frontend assets, grouped by their original filenames.
 SOURCES = {
+'services/roster_import.py': """import csv
+from datetime import datetime
+from io import BytesIO, StringIO
+from pathlib import Path
+from zipfile import ZipFile, BadZipFile
+from xml.etree.ElementTree import ParseError
+
+from openpyxl import load_workbook
+from werkzeug.exceptions import BadRequest
+from models.student import FIELDS, PROFILE_LIMITS
+
+
+def parse_rows(rows):
+    header = [str(v or '').strip().lower() for v in next(rows, ())]
+    if len(set(header)) != len(header) or not set(FIELDS).issubset(header):
+        raise BadRequest('Provide unique headers including ' + ', '.join(FIELDS) + '.')
+    unknown = set(header) - set(FIELDS) - PROFILE_LIMITS.keys()
+    if unknown:
+        raise BadRequest('Unsupported column: ' + ', '.join(sorted(unknown)))
+    entries = []
+    for number, row in enumerate(rows, 2):
+        values = ['' if v is None else v.date().isoformat() if isinstance(v,datetime) else str(v).strip() for v in row]
+        if not any(values):
+            continue
+        if len(values) > len(header):
+            raise BadRequest(f'Row {number}: more values than headers.')
+        entries.append((number, dict(zip(header, values))))
+        if len(entries) > 2000:
+            raise BadRequest('Import up to 2,000 students per file.')
+    if not entries:
+        raise BadRequest('The file contains no students.')
+    return entries
+
+
+def read_roster(upload):
+    if not upload:
+        raise BadRequest('Choose a CSV or XLSX file.')
+    data = upload.read()
+    suffix = Path(upload.filename or '').suffix.lower()
+    try:
+        if suffix == '.csv':
+            return parse_rows(csv.reader(StringIO(data.decode('utf-8-sig'),newline=''),strict=True))
+        if suffix == '.xlsx':
+            with ZipFile(BytesIO(data)) as archive:
+                if sum(item.file_size for item in archive.infolist()) > 16*1024*1024:
+                    raise BadRequest('Workbook is too large.')
+            book = load_workbook(BytesIO(data),read_only=True,data_only=True)
+            try:
+                sheet = book.worksheets[0]
+                if (sheet.max_row or 0)>10000 or (sheet.max_column or 0)>50:
+                    raise BadRequest('Remove unused rows and columns before importing.')
+                return parse_rows(sheet.values)
+            finally:
+                book.close()
+    except (UnicodeError, csv.Error, BadZipFile, KeyError, ValueError, IndexError, ParseError, OSError):
+        raise BadRequest('Unable to read this file. Use UTF-8 CSV or a valid XLSX workbook.')
+    raise BadRequest('Choose a .csv or .xlsx file.')
+""",
     "face_preview.py": '"""Show local face detections. Press Q in the preview window to stop."""\nimport sys\n\nimport cv2\n\n\ndef preview():\n    detector = cv2.CascadeClassifier(cv2.data.haarcascades + \'haarcascade_frontalface_default.xml\')\n    if detector.empty():\n        print(\'Could not load the OpenCV face detector.\', file=sys.stderr)\n        return 1\n    backend = cv2.CAP_AVFOUNDATION if sys.platform == \'darwin\' else cv2.CAP_ANY\n    camera = cv2.VideoCapture(0, backend)\n    window = \'Face Detection\'\n    try:\n        if not camera.isOpened():\n            print(\'Cannot open the camera. Check camera permissions and close other camera previews.\', file=sys.stderr)\n            return 1\n        while True:\n            success, frame = camera.read()\n            if not success:\n                print(\'Camera stopped providing frames.\', file=sys.stderr)\n                return 1\n            gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))\n            faces = detector.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(40, 40))\n            print(f\'Faces detected: {len(faces)}\', end=\'\\r\', flush=True)\n            for x, y, w, h in faces:\n                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 3)\n            cv2.imshow(window, frame)\n            if cv2.waitKey(1) & 0xFF in (ord(\'q\'), ord(\'Q\')) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:\n                return 0\n    except cv2.error as error:\n        print(f\'OpenCV preview error: {error}\', file=sys.stderr)\n        return 1\n    finally:\n        camera.release()\n        cv2.destroyAllWindows()\n        print()\n\n\nif __name__ == \'__main__\':\n    raise SystemExit(preview())\n',
 'app.py': """import hmac
 import os
@@ -28,7 +86,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from config import settings, valid_password
-from database import SCHEMA, close, db, write
+from database import initialize, close, db, write
 from routes.api import api
 from services.demo import seed
 
@@ -62,7 +120,7 @@ def create_app(overrides=None):
     app.teardown_appcontext(close)
     app.register_blueprint(api)
     with app.app_context():
-        db().executescript(SCHEMA)
+        initialize()
         if app.config['DEMO']:
             seed()
 
@@ -180,10 +238,32 @@ CREATE TABLE IF NOT EXISTS student_profiles(
 CREATE TABLE IF NOT EXISTS consent(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
  granted INTEGER NOT NULL CHECK(granted IN (0,1)), changed TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS consent_student ON consent(student_id,id);
-CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
- day TEXT NOT NULL, time TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('Manual','Face scan')), UNIQUE(student_id,day));
-CREATE INDEX IF NOT EXISTS attendance_day ON attendance(day);
+CREATE TABLE IF NOT EXISTS classes(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, start_time TEXT);
+INSERT OR IGNORE INTO classes(id,name) VALUES(1,'General attendance');
 \"\"\"
+
+
+ATTENDANCE_SCHEMA = \"\"\"CREATE TABLE IF NOT EXISTS attendance(
+ id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
+ day TEXT NOT NULL, time TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('Manual','Face scan')),
+ class_id INTEGER NOT NULL DEFAULT 1 REFERENCES classes, arrival TEXT NOT NULL DEFAULT 'Unscheduled',
+ UNIQUE(student_id,day,class_id))\"\"\"
+
+
+def initialize():
+    db().executescript(SCHEMA)
+    with write() as conn:
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(attendance)')}
+        if columns and 'class_id' not in columns:
+            conn.execute('ALTER TABLE attendance RENAME TO attendance_legacy')
+            conn.execute(ATTENDANCE_SCHEMA)
+            conn.execute('INSERT INTO attendance(id,student_id,day,time,method) '
+                         'SELECT id,student_id,day,time,method FROM attendance_legacy')
+            conn.execute('DROP TABLE attendance_legacy')
+        else:
+            conn.execute(ATTENDANCE_SCHEMA)
+        conn.execute('CREATE INDEX IF NOT EXISTS attendance_day ON attendance(day)')
+
 
 
 def db():
@@ -305,7 +385,7 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from database import db, write
 from models.student import SELECT, student, validate, save_profile, PROFILE_LIMITS
-from services.attendance import history, record, stats
+from services.attendance import history, record, stats, clock_time
 from config import valid_password
 from services.detection import face_crop
 from services.recognition import match
@@ -355,7 +435,7 @@ def change_password():
 def students():
     rows = [dict(row) for row in db().execute(SELECT + ' ORDER BY s.name')]
     days = {r[0] for r in db().execute('SELECT DISTINCT day FROM attendance')} | {date.today().isoformat()}
-    totals = dict(db().execute('SELECT student_id,count(*) FROM attendance GROUP BY student_id'))
+    totals = dict(db().execute('SELECT student_id,count(DISTINCT day) FROM attendance GROUP BY student_id'))
     for row in rows:
         row['rate'] = round(100 * totals.get(row['id'], 0) / max(1,sum(d >= row['joined'] for d in days)), 1)
         row['samples'] = len(list((folder('dataset') / str(row['id'])).glob('*.png')))
@@ -365,12 +445,47 @@ def students():
 @api.post('/students')
 def create_student():
     data = body()
-    with write() as conn:
-        sid = conn.execute('INSERT INTO students(name,roll,department,semester,email,joined) VALUES(?,?,?,?,?,?)',
-                           (*validate(data), date.today().isoformat())).lastrowid
-        save_profile(sid, data)
-        consent(sid, data.get('consent', False))
+    with write():
+        sid = insert_student(data)
     return student(sid), 201
+
+
+def insert_student(data):
+    sid = db().execute('INSERT INTO students(name,roll,department,semester,email,joined) VALUES(?,?,?,?,?,?)',
+                       (*validate(data), date.today().isoformat())).lastrowid
+    save_profile(sid, data)
+    consent(sid, data.get('consent', False))
+    return sid
+
+
+@api.post('/students/import')
+def import_students():
+    from services.roster_import import read_roster
+    entries = read_roster(request.files.get('file'))
+    with write():
+        for row, data in entries:
+            try:
+                insert_student(data)
+            except sqlite3.IntegrityError:
+                raise BadRequest(f'Row {row}: duplicate roll number. No students imported.')
+            except BadRequest as error:
+                raise BadRequest(f'Row {row}: {error.description} No students imported.')
+    return dict(imported=len(entries)), 201
+
+
+@api.post('/classes')
+def create_class():
+    data = body()
+    name = data.get('name')
+    if not isinstance(name,str) or not 1 <= len(name.strip()) <= 100:
+        raise BadRequest('Enter a class name of 1 to 100 characters.')
+    start = clock_time(data.get('start_time'))
+    with write() as conn:
+        try:
+            cid = conn.execute('INSERT INTO classes(name,start_time) VALUES(?,?)',(name.strip(),start)).lastrowid
+        except sqlite3.IntegrityError:
+            raise BadRequest('A class with that name already exists.')
+    return dict(id=cid, name=name.strip(), start_time=start), 201
 
 
 @api.patch('/students/<int:sid>')
@@ -428,8 +543,8 @@ def recognize():
         s = match(face)
         if s is None:
             return dict(matched=False)
-        added = record(s['id'], date.today().isoformat(), 'Face scan')
-        return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added)
+        added, arrival = record(s['id'], date.today().isoformat(), 'Face scan', request.args.get('class_id',1))
+        return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added, arrival=arrival)
 
 
 @api.get('/attendance')
@@ -443,8 +558,9 @@ def manual():
     if type(data.get('student_id')) is not int:
         raise BadRequest("Select a student.")
     with write():
-        added = record(data['student_id'], data.get('date',date.today().isoformat()), 'Manual')
-    return dict(recorded=added), 201 if added else 200
+        added, arrival = record(data['student_id'], data.get('date',date.today().isoformat()), 'Manual',
+                                data.get('class_id',1), data.get('time'))
+    return dict(recorded=added, arrival=arrival), 201 if added else 200
 
 
 @api.delete('/attendance/<int:aid>')
@@ -464,10 +580,10 @@ def dashboard():
 def download(fmt):
     if fmt not in ('csv','xlsx'):
         raise BadRequest("Choose csv or xlsx.")
-    fields = ['name','roll','department','semester','day','time','method']
+    fields = ['name','roll','department','semester','day','time','method','class_name','arrival']
     frame = pd.DataFrame(history(request.args), columns=fields)
     # Neutralize spreadsheet formulas in user-controlled text.
-    for col in ['name','roll','department']:
+    for col in ['name','roll','department','class_name']:
         frame[col] = frame[col].map(lambda v: "'" + v if v.lstrip().startswith(('=', '+', '-', '@')) or v.startswith(('\\r','\\n','\\t')) else v)
     out = BytesIO()
     if fmt == 'csv':
@@ -485,7 +601,8 @@ def integrity(_err):
 
 'services/__init__.py': """""",
 
-'services/attendance.py': """from datetime import date, datetime, timedelta
+'services/attendance.py': """import re
+from datetime import date, datetime, timedelta
 from werkzeug.exceptions import BadRequest
 from database import db
 from models.student import student
@@ -501,28 +618,48 @@ def checked_day(raw):
     return day.isoformat()
 
 
-def record(sid, day, method):
+def clock_time(value):
+    if not isinstance(value, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value):
+        raise BadRequest('Enter a time in HH:MM format.')
+    return value
+
+
+def record(sid, day, method, class_id=1, arrival_time=None):
     s = student(sid)
     day = checked_day(day)
     if day < s['joined']:
         raise BadRequest("This date is before registration.")
-    result = db().execute(\"\"\"INSERT INTO attendance(student_id,day,time,method) VALUES(?,?,?,?)
-                             ON CONFLICT(student_id,day) DO NOTHING\"\"\",
-                          (sid, day, datetime.now().strftime('%H:%M:%S'), method))
-    return bool(result.rowcount)
+    if not isinstance(class_id,(int,str)) or isinstance(class_id,bool) or not str(class_id).isdigit():
+        raise BadRequest('Select a class.')
+    course = db().execute('SELECT start_time FROM classes WHERE id=?',(class_id,)).fetchone()
+    if course is None:
+        raise BadRequest('Class does not exist.')
+    stamp = clock_time(arrival_time) + ':00' if arrival_time else datetime.now().strftime('%H:%M:%S')
+    if course['start_time'] and day != date.today().isoformat() and not arrival_time:
+        raise BadRequest('Enter the actual arrival time for a past class.')
+    status = 'Unscheduled'
+    if course['start_time']:
+        status = 'Late' if stamp[:5] > course['start_time'] else 'On time'
+    result = db().execute(\"\"\"INSERT INTO attendance(student_id,day,time,method,class_id,arrival) VALUES(?,?,?,?,?,?)
+                             ON CONFLICT(student_id,day,class_id) DO NOTHING\"\"\",
+                          (sid, day, stamp, method, class_id, status))
+    if not result.rowcount:
+        status = db().execute('SELECT arrival FROM attendance WHERE student_id=? AND day=? AND class_id=?',
+                              (sid, day, class_id)).fetchone()[0]
+    return bool(result.rowcount), status
 
 
 def history(args):
     where, params = [], []
-    for key, column in [('date','a.day'), ('department','s.department'), ('semester','s.semester')]:
+    for key, column in [('date','a.day'), ('class_id','a.class_id'), ('arrival','a.arrival'), ('department','s.department'), ('semester','s.semester')]:
         if args.get(key):
             where.append(column + '=?')
             params.append(args[key])
     if args.get('q'):
         where.append('(instr(lower(s.name),lower(?)) OR instr(lower(s.roll),lower(?)))')
         params.extend([args['q']] * 2)
-    sql = \"\"\"SELECT a.id,s.id student_id,s.name,s.roll,s.department,s.semester,a.day,a.time,a.method
-             FROM attendance a JOIN students s ON s.id=a.student_id\"\"\"
+    sql = \"\"\"SELECT a.id,s.id student_id,s.name,s.roll,s.department,s.semester,a.day,a.time,a.method,a.class_id,c.name class_name,a.arrival
+             FROM attendance a JOIN classes c ON c.id=a.class_id JOIN students s ON s.id=a.student_id\"\"\"
     if where:
         sql += ' WHERE ' + ' AND '.join(where)
     return [dict(r) for r in db().execute(sql + ' ORDER BY a.day DESC,a.time DESC,a.id DESC', params)]
@@ -531,7 +668,7 @@ def history(args):
 def stats():
     today = date.today()
     roster = [r[0] for r in db().execute("SELECT joined FROM students")]
-    counts = dict(db().execute("SELECT day,count(*) FROM attendance GROUP BY day"))
+    counts = dict(db().execute("SELECT day,count(DISTINCT student_id) FROM attendance GROUP BY day"))
     total, present = len(roster), counts.get(today.isoformat(), 0)
     def bucket(first, last):
         days = [d for d in counts.keys() | {today.isoformat()} if first.isoformat() <= d <= last.isoformat()]
@@ -547,7 +684,7 @@ def stats():
             points.append(dict(label=first.strftime('%b' if mode == 'Monthly' else '%d %b'), rate=bucket(first,end)))
             end = first - timedelta(days=1)
         series[mode] = points[::-1]
-    return dict(total=total, present=present, absent=total-present, rate=round(100*present/total,1) if total else 0,
+    return dict(classes=[dict(r) for r in db().execute("SELECT * FROM classes ORDER BY id")], total=total, present=present, absent=total-present, rate=round(100*present/total,1) if total else 0,
                 series=series, date=today.isoformat())
 """,
 
@@ -561,6 +698,7 @@ def seed():
              'Ian Lake','June Bell','Kai Lane','Lia Moon','Max Cole','Nia Page','Omar Vale','Pia Bloom']
     today = date.today()
     with write() as conn:
+        conn.execute("INSERT INTO classes(id,name,start_time) VALUES(2,'Data Structures','09:15')")
         for i,name in enumerate(names, start=1):
             conn.execute('INSERT INTO students VALUES(?,?,?,?,?,?,?)',
                          (i,name,f'FT-{1000+i}', ['Computer Science','Design','Electronics'][i%3],
@@ -570,8 +708,8 @@ def seed():
                 d = today-timedelta(days=offset)
                 if (offset and d.weekday() >= 5) or (i+offset*7)%24 < 3+offset%5:
                     continue
-                conn.execute('INSERT INTO attendance(student_id,day,time,method) VALUES(?,?,?,?)',
-                             (i,d.isoformat(),f'09:{i:02}:00','Manual' if i%5==0 else 'Face scan'))
+                conn.execute('INSERT INTO attendance(student_id,day,time,method,class_id,arrival) VALUES(?,?,?,?,?,?)',
+                             (i,d.isoformat(),f'09:{i:02}:00','Manual' if i%5==0 else 'Face scan',2,'Late' if i>15 else 'On time'))
 """,
 
 'services/detection.py': """import struct
@@ -707,8 +845,8 @@ const pages=['Overview','Students','Attendance','Face scanner'];
 const notice = msg => {$('#notice').textContent=msg; clearTimeout(noteTimer);noteTimer=setTimeout(()=>$('#notice').textContent='',4500);};
 async function api(path,method='GET',data) {
   const headers={'X-CSRF-Token':$('meta[name=csrf]').content};
-  if(data !== undefined) headers['Content-Type']=data instanceof Blob?'image/jpeg':'application/json';
-  const res=await fetch('/api/'+path,{method,headers,body:data instanceof Blob?data:JSON.stringify(data)});
+  if(data !== undefined && !(data instanceof FormData)) headers['Content-Type']=data instanceof Blob?'image/jpeg':'application/json';
+  const res=await fetch('/api/'+path,{method,headers,body:data instanceof Blob || data instanceof FormData?data:JSON.stringify(data)});
   if(res.status===401){location.assign('/login');throw Error('Sign in again.');}
   if(!res.ok){const err=await res.json().catch(()=>({}));throw Object.assign(new Error(err.error||'Request failed. Try again.'),{status:res.status});}
   return res.status===204?null:res.json();
@@ -718,9 +856,9 @@ const heading=(title,sub,buttons='')=>`<div class="heading"><div><h1>${title}</h
 const person=s=>`<div class="person"><span class="avatar">${esc(s.name.split(/\\s+/).slice(0,2).map(w=>w[0]).join(''))}</span><div><strong>${esc(s.name)}</strong><small>${esc(s.roll)}</small></div></div>`;
 function table(head,body,empty){return `<div class="scroll"><table><thead><tr>${head.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${body.join('')}</tbody></table></div>${body.length?'':'<p class="empty">'+empty+'</p>'}`;}
 function attendanceTable(records,editable=false){
- const heads=['Student','Department','Date','Check-in','Method'];
+ const heads=['Student','Department','Class','Date','Check-in','Arrival','Method'];
  if(editable&&!demo) heads.push('Correction');
- return table(heads,records.map(r=>`<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.day)}</td><td>${esc(r.time)}</td><td><span class="pill">${esc(r.method)}</span></td>${editable&&!demo?'<td>'+action('correct:'+r.id,'Remove')+'</td>':''}</tr>`),'No attendance records for this selection.');
+ return table(heads,records.map(r=>`<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.class_name)}</td><td>${esc(r.day)}</td><td>${esc(r.time)}</td><td>${esc(r.arrival)}</td><td><span class="pill">${esc(r.method)}</span></td>${editable&&!demo?'<td>'+action('correct:'+r.id,'Remove')+'</td>':''}</tr>`),'No attendance records for this selection.');
 }
 function overview(){
  const date=new Date(summary.date+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
@@ -741,19 +879,20 @@ function plot(mode){
  chart=new Chart(ctx,{type:'line',data:{labels:pts.map(p=>p.label),datasets:[{label:'Attendance (%)',data:pts.map(p=>p.rate),fill:true,backgroundColor:gradient,borderColor:'#369974',borderWidth:2.5,tension:.25,pointRadius:3}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{min:0,max:100,ticks:{color:muted,stepSize:25,callback:v=>v+'%'},grid:{color:'#879c8c30'}},x:{ticks:{color:muted},grid:{display:false}}}}});
 }
 function directory(){
- $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
+ $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('import','Import students')+' '+action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
  const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent',...(demo?[]:['Manage'])],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
  $('#search').oninput=show;show();
 }
 function historyPage(){
  const opts=arr=>[...new Set(arr)].sort().map(v=>`<option>${esc(v)}</option>`).join('');
- $('#content').innerHTML=heading('Attendance','Review check-ins and download filtered reports.',demo?'':action('manual','＋ Manual check-in','primary'))+
- `<section class="cardx"><div class="tools"><label>Search<input id="query" placeholder="Name or roll number"></label><label>Date<input type="date" id="day"></label><label>Department<select id="dept"><option value="">All departments</option>${opts(roster.map(s=>s.department))}</select></label><label>Semester<select id="sem"><option value="">All semesters</option>${opts(roster.map(s=>s.semester))}</select></label></div><div class="tools"><a class="btnx" id="csv">Download CSV</a><a class="btnx" id="xlsx">Download Excel</a></div><div id="results"></div><div id="paging" class="tools"></div></section>`;
+ $('#content').innerHTML=heading('Attendance','Review check-ins and download filtered reports.',demo?'':action('newclass','Add class')+' '+action('manual','＋ Manual check-in','primary'))+
+ `<section class="cardx"><div class="tools"><label>Search<input id="query" placeholder="Name or roll number"></label><label>Date<input type="date" id="day"></label><label>Class<select id="filter-class"><option value="">All classes</option>${classOptions()}</select></label><label>Arrival<select id="arrival"><option value="">All arrivals</option><option>On time</option><option>Late</option><option>Unscheduled</option></select></label><label>Department<select id="dept"><option value="">All departments</option>${opts(roster.map(s=>s.department))}</select></label><label>Semester<select id="sem"><option value="">All semesters</option>${opts(roster.map(s=>s.semester))}</select></label></div><div class="tools"><a class="btnx" id="csv">Download CSV</a><a class="btnx" id="xlsx">Download Excel</a></div><div id="results"></div><div id="paging" class="tools"></div></section>`;
  let page=0;
  function show(){
  const q=$('#query').value.toLowerCase(),date=$('#day').value,dept=$('#dept').value,sem=$('#sem').value;
- const filtered=rows.filter(r=>(r.name+' '+r.roll).toLowerCase().includes(q)&&(!date||r.day===date)&&(!dept||r.department===dept)&&(!sem||String(r.semester)===sem));
- const params=new URLSearchParams({q,date,department:dept,semester:sem});
+ const classId=$('#filter-class').value, arrival=$('#arrival').value;
+ const filtered=rows.filter(r=>(r.name+' '+r.roll).toLowerCase().includes(q)&&(!classId||String(r.class_id)===classId)&&(!arrival||r.arrival===arrival)&&(!date||r.day===date)&&(!dept||r.department===dept)&&(!sem||String(r.semester)===sem));
+ const params=new URLSearchParams({q,date,department:dept,semester:sem,class_id:classId,arrival});
  for(const fmt of ['csv','xlsx']) $('#'+fmt).href='/api/reports/'+fmt+'?'+params;
  $('#results').innerHTML=attendanceTable(filtered.slice(page*25,page*25+25),true);
  $('#paging').innerHTML=`<button id="prev" ${page===0?'disabled':''}>Previous</button><span>${page+1} / ${Math.max(1,Math.ceil(filtered.length/25))}</span><button id="next" ${(page+1)*25>=filtered.length?'disabled':''}>Next</button>`;
@@ -829,27 +968,41 @@ async function registrationCapture(student) {
  retry.onclick = captureAndTrain;
  await captureAndTrain();
 }
+function classOptions(){
+ return summary.classes.map(c=>`<option value="${c.id}">${esc(c.name)}${c.start_time?' · '+esc(c.start_time):''}</option>`).join('');
+}
+function importRoster(){
+ const template = 'data:text/csv;charset=utf-8,'+encodeURIComponent('name,roll,department,semester,email\\n');
+ form('Import students',`<p class="wide">Upload a UTF-8 CSV or the first worksheet of an Excel workbook. Each student needs a unique roll number. Face consent is collected individually after import.</p>
+ <a class="wide" download="student-template.csv" href="${template}">Download CSV template</a>
+ <label class="wide">Student file<input type="file" required name="file" accept=".csv,.xlsx"></label>`,async fields=>{
+   const result=await api('students/import','POST',fields);
+   return async()=>{$('#dialog').close();await render();notice(result.imported+' students imported.');};
+ });
+}
 function manual(){
  if(!roster.length){notice('Register a student first.');return;}
- form('Manual check-in',`<label class="wide">Student<select name="student">${roster.map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)}</option>`).join('')}</select></label><label class="wide">Attendance date<input required name="date" type="date" value="${summary.date}" max="${summary.date}"></label>`,async f=>{
- const r=await api('attendance','POST',{student_id:Number(f.get('student')),date:f.get('date')});if(!r.recorded)throw Error('This student already has attendance for that date.');
+ form('Manual check-in',`<label class="wide">Student<select name="student">${roster.map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)}</option>`).join('')}</select></label><label class="wide">Class<select name="class_id">${classOptions()}</select></label><label class="wide">Arrival time<input type="time" name="time"></label><label class="wide">Attendance date<input required name="date" type="date" value="${summary.date}" max="${summary.date}"></label>`,async f=>{
+ const r=await api('attendance','POST',{student_id:Number(f.get('student')),date:f.get('date'),class_id:Number(f.get('class_id')),time:f.get('time')});if(!r.recorded)throw Error('This student already has attendance for this class on that date.');
  });
 }
 function stopCamera(){cameraRun++;stream?.getTracks().forEach(t=>t.stop());stream=null;if($('#video'))$('#video').srcObject=null;}
 function scanner(){
  const options=roster.filter(s=>s.consent).map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)} (${s.samples} samples)</option>`).join('');
  $('#content').innerHTML=heading('Face scanner',demo?'Read-only preview using synthetic attendance records.':'Scan one consenting student at a time.')+
- `<div class="scan-layout"><section class="cardx"><div class="camera"><canvas class="face-art" aria-hidden="true"></canvas><video id="video" autoplay playsinline muted></video></div><p id="scan-status" class="sub" role="status">${demo?'Camera disabled in demo mode.':'Camera is off.'}</p></section><section class="cardx"><p class="overline">SCANNER CONTROLS</p><h2>Attendance scan</h2><p class="sub">Matches record one check-in per student per day.</p>${demo?'':('<label>Scan mode<select id="scan-mode"><option value="continuous">Continuous attendance</option><option value="single">Stop after one recognized student</option></select></label><div class="tools">'+action('scan','Start scan','primary')+action('stop','Stop')+'</div>')}<hr><h2>Face enrollment</h2><p class="sub">Capture at least five samples per student with slight changes in angle, then train the model.</p>${demo?'':`<label>Consenting student<select id="subject"><option value="">Select student</option>${options}</select></label><div class="tools">${action('capture','Capture samples')}${action('train','Train model')}</div>`}</section></div>`;
+ `<div class="scan-layout"><section class="cardx"><div class="camera"><canvas class="face-art" aria-hidden="true"></canvas><video id="video" autoplay playsinline muted></video></div><p id="scan-status" class="sub" role="status">${demo?'Camera disabled in demo mode.':'Camera is off.'}</p></section><section class="cardx"><p class="overline">SCANNER CONTROLS</p><h2>Attendance scan</h2><p class="sub">Matches record one check-in per student, class and day.</p>${demo?'':('<label>Class<select id="scan-class">'+classOptions()+'</select></label><label>Scan mode<select id="scan-mode"><option value="continuous">Continuous attendance</option><option value="single">Stop after one recognized student</option></select></label><div class="tools">'+action('scan','Start scan','primary')+action('stop','Stop')+'</div>')}<hr><h2>Face enrollment</h2><p class="sub">Capture at least five samples per student with slight changes in angle, then train the model.</p>${demo?'':`<label>Consenting student<select id="subject"><option value="">Select student</option>${options}</select></label><div class="tools">${action('capture','Capture samples')}${action('train','Train model')}</div>`}</section></div>`;
  drawFace($('.face-art'));
  if ($('#subject') && enrollmentStudent) {
    $('#subject').value = enrollmentStudent;
    enrollmentStudent = '';
    document.querySelector('[data-action=capture]').focus();
  }
+ if($('#scan-class'))$('#scan-class').onchange=()=>{stopCamera();$('#scan-status').textContent='Class changed. Start a new scan.';};
  if($('#subject'))$('#subject').onchange=()=>{stopCamera();$('#scan-status').textContent='Camera is off.';};
 }
 async function startCamera(enroll, registrationId){
  stopCamera();const token=cameraRun, sid=registrationId || $('#subject').value,video=$('#video'),status=$('#scan-status');
+ const scanClass = enroll ? null : $('#scan-class').value;
  if(enroll&&!sid)throw Error('Select a consenting student.');
  if(!navigator.mediaDevices?.getUserMedia)throw Error('Open this workspace on localhost to use the camera.');
  try{
@@ -873,9 +1026,9 @@ async function startCamera(enroll, registrationId){
  canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.85));
  if(token!==cameraRun)break;
- try{const r=await api(enroll?'students/'+sid+'/samples':'recognize','POST',blob);
+ try{const r=await api(enroll?'students/'+sid+'/samples':'recognize?class_id='+encodeURIComponent(scanClass),'POST',blob);
  if(token!==cameraRun)break;
- status.textContent=enroll?`${r.samples} samples saved. Vary the angle slightly.`:r.matched?`${r.name} · ${r.roll} · ${r.recorded?'Checked in':'Already checked in today'}`:'Unknown face. No attendance recorded.';
+ status.textContent=enroll?`${r.samples} samples saved. Vary the angle slightly.`:r.matched?`${r.name} · ${r.roll} · ${r.recorded?'Checked in':'Already checked in for this class'} · ${r.arrival}`:'Unknown face. No attendance recorded.';
  if(!enroll && r.matched && $('#scan-mode').value==='single'){
    stopCamera();status.textContent+=' · Camera off.';return;
  }
@@ -912,6 +1065,10 @@ document.addEventListener('click',async e=>{
  case 'chart':plot(key);break;
  case 'scanner':location.hash='Face scanner';break;
  case 'history':location.hash='Attendance';break;
+ case 'newclass':
+   form('Add class','<label class="wide">Class or subject name<input name="name" required maxlength="100"></label><label class="wide">Start time<input type="time" name="start_time" required></label>',async f=>{await api('classes','POST',Object.fromEntries(f));});
+   break;
+ case 'import':importRoster();break;
  case 'add':editStudent();break;
  case 'profile':showProfile(roster.find(s=>s.id===Number(key)));break;
  case 'edit':editStudent(roster.find(s=>s.id===Number(key)));break;
@@ -1074,6 +1231,57 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.post('students',self.profile | {'semester':15}).status_code,400)
         self.assertEqual(self.post('students',self.profile | {'consent':'yes','roll':'FT02'}).status_code,400)
         self.assertEqual(len(self.client.get('/api/students').json),1)
+
+    def test_class_attendance_and_arrivals(self):
+        sid = self.enroll()
+        class_ids = [self.post('classes', {'name':name,'start_time':'09:00'}).json['id']
+                     for name in ['Math','Physics']]
+        for cid, stamp, status in zip(class_ids,['09:00','09:01'],['On time','Late']):
+            data = dict(student_id=sid, class_id=cid, time=stamp)
+            result = self.post('attendance', data)
+            self.assertEqual(result.status_code, 201)
+            self.assertEqual(result.json['arrival'], status)
+            again = self.post('attendance', data | {'time':'10:00'})
+            self.assertEqual(again.json, dict(recorded=False,arrival=status))
+        self.assertEqual(self.client.get('/api/dashboard').json['present'], 1)
+        self.assertEqual(self.client.get('/api/students').json[0]['rate'], 100)
+        self.assertEqual(self.client.get('/api/attendance?arrival=Late').json[0]['class_name'], 'Physics')
+        report = self.client.get('/api/reports/csv?class_id='+str(class_ids[1])).data
+        self.assertIn(b'Physics',report)
+        self.assertNotIn(b'Math',report)
+
+    def test_import_formats_and_atomicity(self):
+        from openpyxl import Workbook
+        def upload(data,name):
+            return self.client.post('/api/students/import',data={'file':(io.BytesIO(data),name)},headers=self.headers)
+        header = 'name,roll,department,semester,email'
+        row = 'Ada,001,Design,2,ada@example.invalid'
+        invalid = (header+'\\n'+row+'\\n'+row).encode()
+        self.assertEqual(upload(invalid,'invalid.csv').status_code,400)
+        self.assertEqual(self.client.get('/api/students').json,[])
+        self.assertEqual(upload((header+'\\n'+row).encode(),'valid.csv').json['imported'],1)
+        book=Workbook()
+        book.active.append(header.split(','))
+        book.active.append(['Bob','002','Design',2,'bob@example.invalid'])
+        buffer=io.BytesIO()
+        book.save(buffer)
+        self.assertEqual(upload(buffer.getvalue(),'valid.xlsx').status_code,201)
+        records=self.client.get('/api/students').json
+        self.assertEqual([r['roll'] for r in records],['001','002'])
+        self.assertFalse(any(r['consent'] for r in records))
+
+    def test_legacy_checkin_migration(self):
+        from database import initialize
+        sid=self.enroll()
+        with self.app.app_context():
+            db().execute('DROP TABLE attendance')
+            db().execute('CREATE TABLE attendance(id INTEGER PRIMARY KEY,student_id INTEGER,day TEXT,time TEXT,method TEXT,UNIQUE(student_id,day))')
+            db().execute("INSERT INTO attendance VALUES(42,?,?,?,?)",(sid,date.today().isoformat(),'09:01:12','Manual'))
+            initialize()
+            initialize()
+            row = db().execute('SELECT * FROM attendance').fetchone()
+            self.assertEqual((row['id'],row['time'],row['class_id'],row['arrival']),(42,'09:01:12',1,'Unscheduled'))
+            self.assertEqual(db().execute('PRAGMA foreign_key_check').fetchall(),[])
 
     def test_student_profile(self):
         data = self.profile | dict(section='A', program='BSc', academic_year='2026–27',

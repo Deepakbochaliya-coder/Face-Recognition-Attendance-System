@@ -13,10 +13,32 @@ CREATE TABLE IF NOT EXISTS student_profiles(
 CREATE TABLE IF NOT EXISTS consent(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
  granted INTEGER NOT NULL CHECK(granted IN (0,1)), changed TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS consent_student ON consent(student_id,id);
-CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
- day TEXT NOT NULL, time TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('Manual','Face scan')), UNIQUE(student_id,day));
-CREATE INDEX IF NOT EXISTS attendance_day ON attendance(day);
+CREATE TABLE IF NOT EXISTS classes(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, start_time TEXT);
+INSERT OR IGNORE INTO classes(id,name) VALUES(1,'General attendance');
 """
+
+
+ATTENDANCE_SCHEMA = """CREATE TABLE IF NOT EXISTS attendance(
+ id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students ON DELETE CASCADE,
+ day TEXT NOT NULL, time TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('Manual','Face scan')),
+ class_id INTEGER NOT NULL DEFAULT 1 REFERENCES classes, arrival TEXT NOT NULL DEFAULT 'Unscheduled',
+ UNIQUE(student_id,day,class_id))"""
+
+
+def initialize():
+    db().executescript(SCHEMA)
+    with write() as conn:
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(attendance)')}
+        if columns and 'class_id' not in columns:
+            conn.execute('ALTER TABLE attendance RENAME TO attendance_legacy')
+            conn.execute(ATTENDANCE_SCHEMA)
+            conn.execute('INSERT INTO attendance(id,student_id,day,time,method) '
+                         'SELECT id,student_id,day,time,method FROM attendance_legacy')
+            conn.execute('DROP TABLE attendance_legacy')
+        else:
+            conn.execute(ATTENDANCE_SCHEMA)
+        conn.execute('CREATE INDEX IF NOT EXISTS attendance_day ON attendance(day)')
+
 
 
 def db():

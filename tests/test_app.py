@@ -55,6 +55,57 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.post('students',self.profile | {'consent':'yes','roll':'FT02'}).status_code,400)
         self.assertEqual(len(self.client.get('/api/students').json),1)
 
+    def test_class_attendance_and_arrivals(self):
+        sid = self.enroll()
+        class_ids = [self.post('classes', {'name':name,'start_time':'09:00'}).json['id']
+                     for name in ['Math','Physics']]
+        for cid, stamp, status in zip(class_ids,['09:00','09:01'],['On time','Late']):
+            data = dict(student_id=sid, class_id=cid, time=stamp)
+            result = self.post('attendance', data)
+            self.assertEqual(result.status_code, 201)
+            self.assertEqual(result.json['arrival'], status)
+            again = self.post('attendance', data | {'time':'10:00'})
+            self.assertEqual(again.json, dict(recorded=False,arrival=status))
+        self.assertEqual(self.client.get('/api/dashboard').json['present'], 1)
+        self.assertEqual(self.client.get('/api/students').json[0]['rate'], 100)
+        self.assertEqual(self.client.get('/api/attendance?arrival=Late').json[0]['class_name'], 'Physics')
+        report = self.client.get('/api/reports/csv?class_id='+str(class_ids[1])).data
+        self.assertIn(b'Physics',report)
+        self.assertNotIn(b'Math',report)
+
+    def test_import_formats_and_atomicity(self):
+        from openpyxl import Workbook
+        def upload(data,name):
+            return self.client.post('/api/students/import',data={'file':(io.BytesIO(data),name)},headers=self.headers)
+        header = 'name,roll,department,semester,email'
+        row = 'Ada,001,Design,2,ada@example.invalid'
+        invalid = (header+'\n'+row+'\n'+row).encode()
+        self.assertEqual(upload(invalid,'invalid.csv').status_code,400)
+        self.assertEqual(self.client.get('/api/students').json,[])
+        self.assertEqual(upload((header+'\n'+row).encode(),'valid.csv').json['imported'],1)
+        book=Workbook()
+        book.active.append(header.split(','))
+        book.active.append(['Bob','002','Design',2,'bob@example.invalid'])
+        buffer=io.BytesIO()
+        book.save(buffer)
+        self.assertEqual(upload(buffer.getvalue(),'valid.xlsx').status_code,201)
+        records=self.client.get('/api/students').json
+        self.assertEqual([r['roll'] for r in records],['001','002'])
+        self.assertFalse(any(r['consent'] for r in records))
+
+    def test_legacy_checkin_migration(self):
+        from database import initialize
+        sid=self.enroll()
+        with self.app.app_context():
+            db().execute('DROP TABLE attendance')
+            db().execute('CREATE TABLE attendance(id INTEGER PRIMARY KEY,student_id INTEGER,day TEXT,time TEXT,method TEXT,UNIQUE(student_id,day))')
+            db().execute("INSERT INTO attendance VALUES(42,?,?,?,?)",(sid,date.today().isoformat(),'09:01:12','Manual'))
+            initialize()
+            initialize()
+            row = db().execute('SELECT * FROM attendance').fetchone()
+            self.assertEqual((row['id'],row['time'],row['class_id'],row['arrival']),(42,'09:01:12',1,'Unscheduled'))
+            self.assertEqual(db().execute('PRAGMA foreign_key_check').fetchall(),[])
+
     def test_student_profile(self):
         data = self.profile | dict(section='A', program='BSc', academic_year='2026–27',
                                    phone='+91 90000 00000', birth_date='2005-01-01',

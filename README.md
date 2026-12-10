@@ -41,10 +41,10 @@ Open [the demo dashboard](http://127.0.0.1:5051). Each launch generates 24 ficti
 ## Use the private workspace
 
 1. Open **Students → Register student**. Enter their name, unique roll number, department, semester and email. Leave consent unchecked for manual-only attendance. Check it only after the participant agrees to local facial capture and recognition for attendance.
-2. For manual attendance, choose **Manual check-in**, select the student and choose a date on or after registration. Duplicate check-ins leave the original timestamp intact.
+2. For manual attendance, choose **Manual check-in**, select the student and choose a date on or after registration. Select the class and optionally enter the actual arrival time. Duplicate check-ins in the same class leave the original timestamp intact.
 3. For facial enrollment, open **Face scanner**, choose a consenting student and click **Capture samples**. Allow the browser to use the camera. Keep only that student in view and vary their angle slightly. One capture session saves up to eight samples, with a maximum of 30 per student. **Train model** includes consenting students with at least five samples.
 4. Click **Start scan** and have one consenting student face the camera. The scanner shows the matched name, roll number and whether the check-in is new. **Stop** releases the camera. Leaving the scanner also releases it.
-5. Use **Attendance** to search, filter and download the current selection as CSV or Excel. To correct a false match, remove the incorrect check-in, then use **Manual check-in** for the correct student and date. The time on manual entries is the server time of entry.
+5. Use **Attendance** to search, filter and download the current selection as CSV or Excel. To correct a false match, remove the incorrect check-in, then use **Manual check-in** for the correct student and date. Manual entries default to the server time of entry. For a scheduled class on a past date, enter the actual arrival time.
 6. In **Students → Edit**, clear consent and save to erase that student's face crops and invalidate the shared trained model. Earlier attendance remains available. Retrain for the remaining participants. Deleting a student also removes their attendance and consent history.
 7. If the browser denies access, check its site permissions and **System Settings → Privacy & Security → Camera** for that browser, then reload. If no camera is available, use manual check-in.
 
@@ -100,10 +100,12 @@ flowchart LR
 | --- | --- |
 | admins | Primary key id, unique username, salted password hash |
 | students | Primary key id, unique case-insensitive roll, name, department, semester (1–12), email, joined date |
+| classes | Class ID, unique subject name, local start time |
+| student_profiles | Optional student details linked by student ID |
 | consent | Primary key id, student foreign key, granted flag, change timestamp. Latest entry determines current consent |
-| attendance | Primary key id, student foreign key, day, time, method. Unique pair of student and day |
+| attendance | Primary key id, student foreign key, day, time, method. Unique combination of student, class and day |
 
-Both student foreign keys cascade on deletion. Parameterized SQL binds submitted values separately from SQL text. A write transaction serializes recognition against consent changes.
+Student foreign keys cascade on deletion. Parameterized SQL binds submitted values separately from SQL text. A write transaction serializes recognition against consent changes.
 
 ## REST API
 
@@ -118,11 +120,11 @@ The private API authenticates using the Flask session cookie. Sign in through th
 | POST /api/students/{id}/samples | Raw image/jpeg, exactly one detectable face | 201 current sample count |
 | POST /api/model/train | None | 200 student and sample counts |
 | POST /api/recognize | Raw image/jpeg | 200 matched flag, plus name, roll and recorded flag on a match |
-| POST /api/attendance | Integer student_id, optional date (defaults to today) | 201 new or 200 existing, with recorded flag |
+| POST /api/attendance | Integer student_id, optional date (defaults to today), class_id and arrival time (time, HH:MM) | 201 new or 200 existing, with recorded flag |
 | DELETE /api/attendance/{id} | Attendance record ID | 204 |
 | GET /api/attendance | Optional q (name/roll), date, department, semester | 200 newest-first array |
 | GET /api/dashboard | None | 200 totals, attendance rate, date and daily/weekly/monthly series |
-| GET /api/reports/csv or /api/reports/xlsx | Same filters as attendance history | 200 downloadable file |
+| GET /api/reports/csv or /api/reports/xlsx | Same filters as attendance history, including class_id and arrival | 200 downloadable file |
 
 Typical errors include 400 for invalid inputs, 401 for an unauthenticated API read, 403 for missing consent, invalid CSRF or demo writes, 404 for an unknown record, 409 for duplicate rolls or unavailable training data, and 413 for an oversized request. Maximum request size is 2 MiB and maximum frame dimension is 1600 pixels.
 
@@ -186,8 +188,23 @@ Private database files, session keys, face crops, trained models, .env and the v
 
 ## Future improvements
 
-Add an explicit teaching calendar to count all-absent historical days, track attendance by class session, add a correction audit trail, and evaluate false-accept and false-reject rates with a consented validation set. A larger deployment would also need role-based permissions, login throttling and a storage retention policy.
+Add an explicit teaching calendar to count all-absent historical days, add a correction audit trail, and evaluate false-accept and false-reject rates with a consented validation set. A larger deployment would also need role-based permissions, login throttling and a storage retention policy.
 
 ## Native face detection preview
 
 Run `python FaceTrackAI.py --face-preview` in the activated environment. Allow camera access for VS Code or Terminal in macOS settings. The local preview draws a green box around each detected face and prints the count. Press Q in the preview window to exit. This mode displays frames without saving images or recording attendance.
+
+## Classes, late arrivals and roster import
+
+From **Attendance → Add class**, enter a class or subject name and its start time in the server’s local timezone. Select the class in **Face scanner** or **Manual check-in**. Each student can attend multiple classes on one date. Arrival during the scheduled start minute or earlier is **On time**. A later minute is **Late**. Historical records and check-ins without a schedule use **General attendance** and **Unscheduled**. Dashboard totals count distinct students each day. History and report downloads can be filtered by class and arrival status.
+
+From **Students → Import students**, download the CSV template or upload a UTF-8 CSV or XLSX workbook. Use the first worksheet with these column headers:
+
+```csv
+name,roll,department,semester,email
+Example Student,FT001,Computer Science,2,student@example.invalid
+```
+
+Optional profile columns are program, section, academic_year, phone, birth_date, address, guardian_name and guardian_phone. Format roll numbers and phone numbers as text in Excel to keep leading zeros. Use up to 2,000 students per file within the app’s 2 MiB request limit. A duplicate roll or invalid row cancels the import. Imported students start with facial consent off.
+
+The authenticated API accepts **POST /api/classes** with name and start_time, **POST /api/students/import** with multipart field file, and **POST /api/recognize?class_id=ID** with a JPEG. Available classes are included in **GET /api/dashboard**.

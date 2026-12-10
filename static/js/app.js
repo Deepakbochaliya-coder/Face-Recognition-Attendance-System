@@ -18,8 +18,8 @@ const pages=['Overview','Students','Attendance','Face scanner'];
 const notice = msg => {$('#notice').textContent=msg; clearTimeout(noteTimer);noteTimer=setTimeout(()=>$('#notice').textContent='',4500);};
 async function api(path,method='GET',data) {
   const headers={'X-CSRF-Token':$('meta[name=csrf]').content};
-  if(data !== undefined) headers['Content-Type']=data instanceof Blob?'image/jpeg':'application/json';
-  const res=await fetch('/api/'+path,{method,headers,body:data instanceof Blob?data:JSON.stringify(data)});
+  if(data !== undefined && !(data instanceof FormData)) headers['Content-Type']=data instanceof Blob?'image/jpeg':'application/json';
+  const res=await fetch('/api/'+path,{method,headers,body:data instanceof Blob || data instanceof FormData?data:JSON.stringify(data)});
   if(res.status===401){location.assign('/login');throw Error('Sign in again.');}
   if(!res.ok){const err=await res.json().catch(()=>({}));throw Object.assign(new Error(err.error||'Request failed. Try again.'),{status:res.status});}
   return res.status===204?null:res.json();
@@ -29,9 +29,9 @@ const heading=(title,sub,buttons='')=>`<div class="heading"><div><h1>${title}</h
 const person=s=>`<div class="person"><span class="avatar">${esc(s.name.split(/\s+/).slice(0,2).map(w=>w[0]).join(''))}</span><div><strong>${esc(s.name)}</strong><small>${esc(s.roll)}</small></div></div>`;
 function table(head,body,empty){return `<div class="scroll"><table><thead><tr>${head.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${body.join('')}</tbody></table></div>${body.length?'':'<p class="empty">'+empty+'</p>'}`;}
 function attendanceTable(records,editable=false){
- const heads=['Student','Department','Date','Check-in','Method'];
+ const heads=['Student','Department','Class','Date','Check-in','Arrival','Method'];
  if(editable&&!demo) heads.push('Correction');
- return table(heads,records.map(r=>`<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.day)}</td><td>${esc(r.time)}</td><td><span class="pill">${esc(r.method)}</span></td>${editable&&!demo?'<td>'+action('correct:'+r.id,'Remove')+'</td>':''}</tr>`),'No attendance records for this selection.');
+ return table(heads,records.map(r=>`<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.class_name)}</td><td>${esc(r.day)}</td><td>${esc(r.time)}</td><td>${esc(r.arrival)}</td><td><span class="pill">${esc(r.method)}</span></td>${editable&&!demo?'<td>'+action('correct:'+r.id,'Remove')+'</td>':''}</tr>`),'No attendance records for this selection.');
 }
 function overview(){
  const date=new Date(summary.date+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
@@ -52,19 +52,20 @@ function plot(mode){
  chart=new Chart(ctx,{type:'line',data:{labels:pts.map(p=>p.label),datasets:[{label:'Attendance (%)',data:pts.map(p=>p.rate),fill:true,backgroundColor:gradient,borderColor:'#369974',borderWidth:2.5,tension:.25,pointRadius:3}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{min:0,max:100,ticks:{color:muted,stepSize:25,callback:v=>v+'%'},grid:{color:'#879c8c30'}},x:{ticks:{color:muted},grid:{display:false}}}}});
 }
 function directory(){
- $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
+ $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('import','Import students')+' '+action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
  const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent',...(demo?[]:['Manage'])],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
  $('#search').oninput=show;show();
 }
 function historyPage(){
  const opts=arr=>[...new Set(arr)].sort().map(v=>`<option>${esc(v)}</option>`).join('');
- $('#content').innerHTML=heading('Attendance','Review check-ins and download filtered reports.',demo?'':action('manual','＋ Manual check-in','primary'))+
- `<section class="cardx"><div class="tools"><label>Search<input id="query" placeholder="Name or roll number"></label><label>Date<input type="date" id="day"></label><label>Department<select id="dept"><option value="">All departments</option>${opts(roster.map(s=>s.department))}</select></label><label>Semester<select id="sem"><option value="">All semesters</option>${opts(roster.map(s=>s.semester))}</select></label></div><div class="tools"><a class="btnx" id="csv">Download CSV</a><a class="btnx" id="xlsx">Download Excel</a></div><div id="results"></div><div id="paging" class="tools"></div></section>`;
+ $('#content').innerHTML=heading('Attendance','Review check-ins and download filtered reports.',demo?'':action('newclass','Add class')+' '+action('manual','＋ Manual check-in','primary'))+
+ `<section class="cardx"><div class="tools"><label>Search<input id="query" placeholder="Name or roll number"></label><label>Date<input type="date" id="day"></label><label>Class<select id="filter-class"><option value="">All classes</option>${classOptions()}</select></label><label>Arrival<select id="arrival"><option value="">All arrivals</option><option>On time</option><option>Late</option><option>Unscheduled</option></select></label><label>Department<select id="dept"><option value="">All departments</option>${opts(roster.map(s=>s.department))}</select></label><label>Semester<select id="sem"><option value="">All semesters</option>${opts(roster.map(s=>s.semester))}</select></label></div><div class="tools"><a class="btnx" id="csv">Download CSV</a><a class="btnx" id="xlsx">Download Excel</a></div><div id="results"></div><div id="paging" class="tools"></div></section>`;
  let page=0;
  function show(){
  const q=$('#query').value.toLowerCase(),date=$('#day').value,dept=$('#dept').value,sem=$('#sem').value;
- const filtered=rows.filter(r=>(r.name+' '+r.roll).toLowerCase().includes(q)&&(!date||r.day===date)&&(!dept||r.department===dept)&&(!sem||String(r.semester)===sem));
- const params=new URLSearchParams({q,date,department:dept,semester:sem});
+ const classId=$('#filter-class').value, arrival=$('#arrival').value;
+ const filtered=rows.filter(r=>(r.name+' '+r.roll).toLowerCase().includes(q)&&(!classId||String(r.class_id)===classId)&&(!arrival||r.arrival===arrival)&&(!date||r.day===date)&&(!dept||r.department===dept)&&(!sem||String(r.semester)===sem));
+ const params=new URLSearchParams({q,date,department:dept,semester:sem,class_id:classId,arrival});
  for(const fmt of ['csv','xlsx']) $('#'+fmt).href='/api/reports/'+fmt+'?'+params;
  $('#results').innerHTML=attendanceTable(filtered.slice(page*25,page*25+25),true);
  $('#paging').innerHTML=`<button id="prev" ${page===0?'disabled':''}>Previous</button><span>${page+1} / ${Math.max(1,Math.ceil(filtered.length/25))}</span><button id="next" ${(page+1)*25>=filtered.length?'disabled':''}>Next</button>`;
@@ -140,27 +141,41 @@ async function registrationCapture(student) {
  retry.onclick = captureAndTrain;
  await captureAndTrain();
 }
+function classOptions(){
+ return summary.classes.map(c=>`<option value="${c.id}">${esc(c.name)}${c.start_time?' · '+esc(c.start_time):''}</option>`).join('');
+}
+function importRoster(){
+ const template = 'data:text/csv;charset=utf-8,'+encodeURIComponent('name,roll,department,semester,email\n');
+ form('Import students',`<p class="wide">Upload a UTF-8 CSV or the first worksheet of an Excel workbook. Each student needs a unique roll number. Face consent is collected individually after import.</p>
+ <a class="wide" download="student-template.csv" href="${template}">Download CSV template</a>
+ <label class="wide">Student file<input type="file" required name="file" accept=".csv,.xlsx"></label>`,async fields=>{
+   const result=await api('students/import','POST',fields);
+   return async()=>{$('#dialog').close();await render();notice(result.imported+' students imported.');};
+ });
+}
 function manual(){
  if(!roster.length){notice('Register a student first.');return;}
- form('Manual check-in',`<label class="wide">Student<select name="student">${roster.map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)}</option>`).join('')}</select></label><label class="wide">Attendance date<input required name="date" type="date" value="${summary.date}" max="${summary.date}"></label>`,async f=>{
- const r=await api('attendance','POST',{student_id:Number(f.get('student')),date:f.get('date')});if(!r.recorded)throw Error('This student already has attendance for that date.');
+ form('Manual check-in',`<label class="wide">Student<select name="student">${roster.map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)}</option>`).join('')}</select></label><label class="wide">Class<select name="class_id">${classOptions()}</select></label><label class="wide">Arrival time<input type="time" name="time"></label><label class="wide">Attendance date<input required name="date" type="date" value="${summary.date}" max="${summary.date}"></label>`,async f=>{
+ const r=await api('attendance','POST',{student_id:Number(f.get('student')),date:f.get('date'),class_id:Number(f.get('class_id')),time:f.get('time')});if(!r.recorded)throw Error('This student already has attendance for this class on that date.');
  });
 }
 function stopCamera(){cameraRun++;stream?.getTracks().forEach(t=>t.stop());stream=null;if($('#video'))$('#video').srcObject=null;}
 function scanner(){
  const options=roster.filter(s=>s.consent).map(s=>`<option value="${s.id}">${esc(s.name)} · ${esc(s.roll)} (${s.samples} samples)</option>`).join('');
  $('#content').innerHTML=heading('Face scanner',demo?'Read-only preview using synthetic attendance records.':'Scan one consenting student at a time.')+
- `<div class="scan-layout"><section class="cardx"><div class="camera"><canvas class="face-art" aria-hidden="true"></canvas><video id="video" autoplay playsinline muted></video></div><p id="scan-status" class="sub" role="status">${demo?'Camera disabled in demo mode.':'Camera is off.'}</p></section><section class="cardx"><p class="overline">SCANNER CONTROLS</p><h2>Attendance scan</h2><p class="sub">Matches record one check-in per student per day.</p>${demo?'':('<label>Scan mode<select id="scan-mode"><option value="continuous">Continuous attendance</option><option value="single">Stop after one recognized student</option></select></label><div class="tools">'+action('scan','Start scan','primary')+action('stop','Stop')+'</div>')}<hr><h2>Face enrollment</h2><p class="sub">Capture at least five samples per student with slight changes in angle, then train the model.</p>${demo?'':`<label>Consenting student<select id="subject"><option value="">Select student</option>${options}</select></label><div class="tools">${action('capture','Capture samples')}${action('train','Train model')}</div>`}</section></div>`;
+ `<div class="scan-layout"><section class="cardx"><div class="camera"><canvas class="face-art" aria-hidden="true"></canvas><video id="video" autoplay playsinline muted></video></div><p id="scan-status" class="sub" role="status">${demo?'Camera disabled in demo mode.':'Camera is off.'}</p></section><section class="cardx"><p class="overline">SCANNER CONTROLS</p><h2>Attendance scan</h2><p class="sub">Matches record one check-in per student, class and day.</p>${demo?'':('<label>Class<select id="scan-class">'+classOptions()+'</select></label><label>Scan mode<select id="scan-mode"><option value="continuous">Continuous attendance</option><option value="single">Stop after one recognized student</option></select></label><div class="tools">'+action('scan','Start scan','primary')+action('stop','Stop')+'</div>')}<hr><h2>Face enrollment</h2><p class="sub">Capture at least five samples per student with slight changes in angle, then train the model.</p>${demo?'':`<label>Consenting student<select id="subject"><option value="">Select student</option>${options}</select></label><div class="tools">${action('capture','Capture samples')}${action('train','Train model')}</div>`}</section></div>`;
  drawFace($('.face-art'));
  if ($('#subject') && enrollmentStudent) {
    $('#subject').value = enrollmentStudent;
    enrollmentStudent = '';
    document.querySelector('[data-action=capture]').focus();
  }
+ if($('#scan-class'))$('#scan-class').onchange=()=>{stopCamera();$('#scan-status').textContent='Class changed. Start a new scan.';};
  if($('#subject'))$('#subject').onchange=()=>{stopCamera();$('#scan-status').textContent='Camera is off.';};
 }
 async function startCamera(enroll, registrationId){
  stopCamera();const token=cameraRun, sid=registrationId || $('#subject').value,video=$('#video'),status=$('#scan-status');
+ const scanClass = enroll ? null : $('#scan-class').value;
  if(enroll&&!sid)throw Error('Select a consenting student.');
  if(!navigator.mediaDevices?.getUserMedia)throw Error('Open this workspace on localhost to use the camera.');
  try{
@@ -184,9 +199,9 @@ async function startCamera(enroll, registrationId){
  canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.85));
  if(token!==cameraRun)break;
- try{const r=await api(enroll?'students/'+sid+'/samples':'recognize','POST',blob);
+ try{const r=await api(enroll?'students/'+sid+'/samples':'recognize?class_id='+encodeURIComponent(scanClass),'POST',blob);
  if(token!==cameraRun)break;
- status.textContent=enroll?`${r.samples} samples saved. Vary the angle slightly.`:r.matched?`${r.name} · ${r.roll} · ${r.recorded?'Checked in':'Already checked in today'}`:'Unknown face. No attendance recorded.';
+ status.textContent=enroll?`${r.samples} samples saved. Vary the angle slightly.`:r.matched?`${r.name} · ${r.roll} · ${r.recorded?'Checked in':'Already checked in for this class'} · ${r.arrival}`:'Unknown face. No attendance recorded.';
  if(!enroll && r.matched && $('#scan-mode').value==='single'){
    stopCamera();status.textContent+=' · Camera off.';return;
  }
@@ -223,6 +238,10 @@ document.addEventListener('click',async e=>{
  case 'chart':plot(key);break;
  case 'scanner':location.hash='Face scanner';break;
  case 'history':location.hash='Attendance';break;
+ case 'newclass':
+   form('Add class','<label class="wide">Class or subject name<input name="name" required maxlength="100"></label><label class="wide">Start time<input type="time" name="start_time" required></label>',async f=>{await api('classes','POST',Object.fromEntries(f));});
+   break;
+ case 'import':importRoster();break;
  case 'add':editStudent();break;
  case 'profile':showProfile(roster.find(s=>s.id===Number(key)));break;
  case 'edit':editStudent(roster.find(s=>s.id===Number(key)));break;
