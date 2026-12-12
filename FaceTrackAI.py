@@ -385,7 +385,7 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from database import db, write
 from models.student import SELECT, student, validate, save_profile, PROFILE_LIMITS
-from services.attendance import history, record, stats, clock_time
+from services.attendance import history, record, stats, clock_time, missing_checkins
 from config import valid_password
 from services.detection import face_crop
 from services.recognition import match
@@ -547,6 +547,11 @@ def recognize():
         return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added, arrival=arrival)
 
 
+@api.get('/attendance/missing')
+def missing():
+    return missing_checkins(request.args.get('date', date.today().isoformat()))
+
+
 @api.get('/attendance')
 def attendance():
     return history(request.args)
@@ -651,7 +656,7 @@ def record(sid, day, method, class_id=1, arrival_time=None):
 
 def history(args):
     where, params = [], []
-    for key, column in [('date','a.day'), ('class_id','a.class_id'), ('arrival','a.arrival'), ('department','s.department'), ('semester','s.semester')]:
+    for key, column in [('student_id','a.student_id'), ('date','a.day'), ('class_id','a.class_id'), ('arrival','a.arrival'), ('department','s.department'), ('semester','s.semester')]:
         if args.get(key):
             where.append(column + '=?')
             params.append(args[key])
@@ -686,6 +691,15 @@ def stats():
         series[mode] = points[::-1]
     return dict(classes=[dict(r) for r in db().execute("SELECT * FROM classes ORDER BY id")], total=total, present=present, absent=total-present, rate=round(100*present/total,1) if total else 0,
                 series=series, date=today.isoformat())
+
+
+def missing_checkins(day):
+    day = checked_day(day)
+    rows = db().execute(\"\"\"SELECT s.name,s.roll,s.department,s.semester FROM students s
+                           WHERE s.joined <= ? AND NOT EXISTS (
+                               SELECT 1 FROM attendance a WHERE a.student_id=s.id AND a.day=?)
+                           ORDER BY s.name COLLATE NOCASE,s.roll\"\"\", (day, day))
+    return [dict(row) for row in rows]
 """,
 
 'services/demo.py': """from datetime import date, timedelta
@@ -863,7 +877,7 @@ function attendanceTable(records,editable=false){
 function overview(){
  const date=new Date(summary.date+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
  const cards=[['Registered students',summary.total,'users'],['Present today',summary.present,'check'],['Absent today',summary.absent,'absent'],['Attendance rate',summary.rate+'%','rate']];
- $('#content').innerHTML=heading('Attendance overview',date,demo?'':action('manual','＋ Manual check-in','primary'))+
+ $('#content').innerHTML=heading('Attendance overview',date,action('missing','Missing check-ins')+' '+(demo?'':action('manual','＋ Manual check-in','primary')))+
  `<div class="metrics">${cards.map(([k,v,i])=>`<div class="metric"><label>${icon(i)} ${k}</label><strong>${v}</strong></div>`).join('')}</div>
  <div class="two"><section class="cardx"><div class="panel-head"><div><p class="overline">ANALYTICS</p><h2>Attendance trend</h2></div><div class="seg">${['Daily','Weekly','Monthly'].map(k=>action('chart:'+k,k)).join('')}</div></div><div class="chart-wrap"><canvas id="chart" aria-label="Attendance rate over time" role="img"></canvas></div></section>
  <section class="station cardx"><p class="overline">RECOGNITION STATION</p><canvas class="face-art" aria-hidden="true"></canvas><h2>Face scanner</h2>${action('scanner',demo?'Preview scanner →':'Open scanner →')}</section></div>
@@ -880,7 +894,7 @@ function plot(mode){
 }
 function directory(){
  $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('import','Import students')+' '+action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
- const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent',...(demo?[]:['Manage'])],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
+ const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent','Manage'],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'<td>'+action('profile:'+s.id,'View profile')+'</td>':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
  $('#search').oninput=show;show();
 }
 function historyPage(){
@@ -921,7 +935,32 @@ const profileFields = [
 function showProfile(s) {
  const fields = [['roll','Roll number'],['department','Department'],['semester','Semester'],['email','Email address'],
                  ...profileFields,['joined','Registered on']];
- modal(s.name, '<dl>'+fields.map(([key,label])=>`<dt>${label}</dt><dd>${esc(s[key] || '—')}</dd>`).join('')+'</dl>');
+ modal(s.name, '<details><summary>Student information</summary><dl>'+fields.map(([key,label])=>`<dt>${label}</dt><dd>${esc(s[key] || '—')}</dd>`).join('')+'</dl></details><h3 class="mt-3">Attendance history</h3><div id="student-history" role="status">Loading…</div>');
+ const target=$('#student-history');
+ api('attendance?student_id='+s.id).then(records=>{
+   target.innerHTML=table(['Date','Class','Time','Arrival','Method'],records.map(r=>
+     `<tr><td>${esc(r.day)}</td><td>${esc(r.class_name)}</td><td>${esc(r.time)}</td><td>${esc(r.arrival)}</td><td>${esc(r.method)}</td></tr>`),'No check-ins recorded for this student.');
+ }).catch(err=>{target.textContent=err.message;});
+}
+function missingCheckins(){
+ modal('Missing check-ins',`<label>Attendance date<input id="missing-date" type="date" value="${summary.date}" max="${summary.date}"></label>
+ <p class="sub">Students registered by this date who had no check-in in any class.</p>
+ <div id="missing-list" role="status"></div>`);
+ const input=$('#missing-date'), target=$('#missing-list');
+ let requestNumber=0;
+ async function load(){
+   const current=++requestNumber;
+   if(!input.value || !input.validity.valid){target.textContent='Select today or an earlier date.';return;}
+   target.textContent='Loading…';
+   try{
+     const missing=await api('attendance/missing?date='+encodeURIComponent(input.value));
+     if(current!==requestNumber)return;
+     target.innerHTML=`<p class="sub">${missing.length} students without a check-in</p>`+
+       table(['Student','Department','Semester'],missing.map(r=>
+         `<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.semester)}</td></tr>`),'No missing check-ins for this date.');
+   }catch(err){if(current===requestNumber)target.textContent=err.message;}
+ }
+ input.onchange=load;load();
 }
 function editStudent(s={}){
  const fields=[['name','Full name','text'],['roll','Roll number','text'],['department','Department','text'],['semester','Semester','number'],['email','Email address','email']].map(([key,label,type])=>
@@ -1070,6 +1109,7 @@ document.addEventListener('click',async e=>{
    break;
  case 'import':importRoster();break;
  case 'add':editStudent();break;
+ case 'missing':missingCheckins();break;
  case 'profile':showProfile(roster.find(s=>s.id===Number(key)));break;
  case 'edit':editStudent(roster.find(s=>s.id===Number(key)));break;
  case 'enroll':enrollmentStudent=key;location.hash='Face scanner';break;
@@ -1282,6 +1322,19 @@ class Workflow(unittest.TestCase):
             row = db().execute('SELECT * FROM attendance').fetchone()
             self.assertEqual((row['id'],row['time'],row['class_id'],row['arrival']),(42,'09:01:12',1,'Unscheduled'))
             self.assertEqual(db().execute('PRAGMA foreign_key_check').fetchall(),[])
+
+    def test_missing_and_individual_history(self):
+        first = self.enroll()
+        other = self.post('students', self.profile | {'roll':'OTHER'}).json['id']
+        self.assertEqual(len(self.client.get('/api/attendance/missing').json), 2)
+        cid = self.post('classes', {'name':'Lab','start_time':'08:00'}).json['id']
+        for class_id in [1,cid]:
+            self.post('attendance', {'student_id':first,'class_id':class_id})
+        self.assertEqual([r['roll'] for r in self.client.get('/api/attendance/missing').json], ['OTHER'])
+        self.assertEqual(len(self.client.get(f'/api/attendance?student_id={first}').json), 2)
+        self.assertEqual(self.client.get(f'/api/attendance?student_id={other}').json, [])
+        self.assertEqual(self.client.get('/api/attendance/missing?date=2001-01-01').json, [])
+        self.assertEqual(self.client.get('/api/attendance/missing?date=invalid').status_code, 400)
 
     def test_student_profile(self):
         data = self.profile | dict(section='A', program='BSc', academic_year='2026–27',

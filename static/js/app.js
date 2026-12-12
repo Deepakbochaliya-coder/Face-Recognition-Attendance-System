@@ -36,7 +36,7 @@ function attendanceTable(records,editable=false){
 function overview(){
  const date=new Date(summary.date+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
  const cards=[['Registered students',summary.total,'users'],['Present today',summary.present,'check'],['Absent today',summary.absent,'absent'],['Attendance rate',summary.rate+'%','rate']];
- $('#content').innerHTML=heading('Attendance overview',date,demo?'':action('manual','＋ Manual check-in','primary'))+
+ $('#content').innerHTML=heading('Attendance overview',date,action('missing','Missing check-ins')+' '+(demo?'':action('manual','＋ Manual check-in','primary')))+
  `<div class="metrics">${cards.map(([k,v,i])=>`<div class="metric"><label>${icon(i)} ${k}</label><strong>${v}</strong></div>`).join('')}</div>
  <div class="two"><section class="cardx"><div class="panel-head"><div><p class="overline">ANALYTICS</p><h2>Attendance trend</h2></div><div class="seg">${['Daily','Weekly','Monthly'].map(k=>action('chart:'+k,k)).join('')}</div></div><div class="chart-wrap"><canvas id="chart" aria-label="Attendance rate over time" role="img"></canvas></div></section>
  <section class="station cardx"><p class="overline">RECOGNITION STATION</p><canvas class="face-art" aria-hidden="true"></canvas><h2>Face scanner</h2>${action('scanner',demo?'Preview scanner →':'Open scanner →')}</section></div>
@@ -53,7 +53,7 @@ function plot(mode){
 }
 function directory(){
  $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('import','Import students')+' '+action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
- const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent',...(demo?[]:['Manage'])],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
+ const show=()=>{const q=$('#search').value.toLowerCase();$('#results').innerHTML=table(['Student','Department','Semester','Attendance','Face consent','Manage'],roster.filter(s=>(s.name+' '+s.roll).toLowerCase().includes(q)).map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${s.semester}</td><td>${s.rate}%</td><td>${s.consent?'Granted':'None'}</td>${demo?'<td>'+action('profile:'+s.id,'View profile')+'</td>':'<td>'+action('profile:'+s.id,'View profile')+' '+(s.consent ? action('enroll:'+s.id,'Add face')+' ' : '')+action('edit:'+s.id,'Edit')+' '+action('delete:'+s.id,'Delete')+'</td>'}</tr>`),'No matching students.');};
  $('#search').oninput=show;show();
 }
 function historyPage(){
@@ -94,7 +94,32 @@ const profileFields = [
 function showProfile(s) {
  const fields = [['roll','Roll number'],['department','Department'],['semester','Semester'],['email','Email address'],
                  ...profileFields,['joined','Registered on']];
- modal(s.name, '<dl>'+fields.map(([key,label])=>`<dt>${label}</dt><dd>${esc(s[key] || '—')}</dd>`).join('')+'</dl>');
+ modal(s.name, '<details><summary>Student information</summary><dl>'+fields.map(([key,label])=>`<dt>${label}</dt><dd>${esc(s[key] || '—')}</dd>`).join('')+'</dl></details><h3 class="mt-3">Attendance history</h3><div id="student-history" role="status">Loading…</div>');
+ const target=$('#student-history');
+ api('attendance?student_id='+s.id).then(records=>{
+   target.innerHTML=table(['Date','Class','Time','Arrival','Method'],records.map(r=>
+     `<tr><td>${esc(r.day)}</td><td>${esc(r.class_name)}</td><td>${esc(r.time)}</td><td>${esc(r.arrival)}</td><td>${esc(r.method)}</td></tr>`),'No check-ins recorded for this student.');
+ }).catch(err=>{target.textContent=err.message;});
+}
+function missingCheckins(){
+ modal('Missing check-ins',`<label>Attendance date<input id="missing-date" type="date" value="${summary.date}" max="${summary.date}"></label>
+ <p class="sub">Students registered by this date who had no check-in in any class.</p>
+ <div id="missing-list" role="status"></div>`);
+ const input=$('#missing-date'), target=$('#missing-list');
+ let requestNumber=0;
+ async function load(){
+   const current=++requestNumber;
+   if(!input.value || !input.validity.valid){target.textContent='Select today or an earlier date.';return;}
+   target.textContent='Loading…';
+   try{
+     const missing=await api('attendance/missing?date='+encodeURIComponent(input.value));
+     if(current!==requestNumber)return;
+     target.innerHTML=`<p class="sub">${missing.length} students without a check-in</p>`+
+       table(['Student','Department','Semester'],missing.map(r=>
+         `<tr><td>${person(r)}</td><td>${esc(r.department)}</td><td>${esc(r.semester)}</td></tr>`),'No missing check-ins for this date.');
+   }catch(err){if(current===requestNumber)target.textContent=err.message;}
+ }
+ input.onchange=load;load();
 }
 function editStudent(s={}){
  const fields=[['name','Full name','text'],['roll','Roll number','text'],['department','Department','text'],['semester','Semester','number'],['email','Email address','email']].map(([key,label,type])=>
@@ -243,6 +268,7 @@ document.addEventListener('click',async e=>{
    break;
  case 'import':importRoster();break;
  case 'add':editStudent();break;
+ case 'missing':missingCheckins();break;
  case 'profile':showProfile(roster.find(s=>s.id===Number(key)));break;
  case 'edit':editStudent(roster.find(s=>s.id===Number(key)));break;
  case 'enroll':enrollmentStudent=key;location.hash='Face scanner';break;

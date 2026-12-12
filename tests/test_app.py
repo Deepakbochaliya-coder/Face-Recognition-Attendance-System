@@ -106,6 +106,19 @@ class Workflow(unittest.TestCase):
             self.assertEqual((row['id'],row['time'],row['class_id'],row['arrival']),(42,'09:01:12',1,'Unscheduled'))
             self.assertEqual(db().execute('PRAGMA foreign_key_check').fetchall(),[])
 
+    def test_missing_and_individual_history(self):
+        first = self.enroll()
+        other = self.post('students', self.profile | {'roll':'OTHER'}).json['id']
+        self.assertEqual(len(self.client.get('/api/attendance/missing').json), 2)
+        cid = self.post('classes', {'name':'Lab','start_time':'08:00'}).json['id']
+        for class_id in [1,cid]:
+            self.post('attendance', {'student_id':first,'class_id':class_id})
+        self.assertEqual([r['roll'] for r in self.client.get('/api/attendance/missing').json], ['OTHER'])
+        self.assertEqual(len(self.client.get(f'/api/attendance?student_id={first}').json), 2)
+        self.assertEqual(self.client.get(f'/api/attendance?student_id={other}').json, [])
+        self.assertEqual(self.client.get('/api/attendance/missing?date=2001-01-01').json, [])
+        self.assertEqual(self.client.get('/api/attendance/missing?date=invalid').status_code, 400)
+
     def test_student_profile(self):
         data = self.profile | dict(section='A', program='BSc', academic_year='2026–27',
                                    phone='+91 90000 00000', birth_date='2005-01-01',

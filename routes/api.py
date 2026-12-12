@@ -9,7 +9,7 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from database import db, write
 from models.student import SELECT, student, validate, save_profile, PROFILE_LIMITS
-from services.attendance import history, record, stats, clock_time
+from services.attendance import history, record, stats, clock_time, missing_checkins
 from config import valid_password
 from services.detection import face_crop
 from services.recognition import match
@@ -169,6 +169,11 @@ def recognize():
             return dict(matched=False)
         added, arrival = record(s['id'], date.today().isoformat(), 'Face scan', request.args.get('class_id',1))
         return dict(matched=True, name=s['name'], roll=s['roll'], recorded=added, arrival=arrival)
+
+
+@api.get('/attendance/missing')
+def missing():
+    return missing_checkins(request.args.get('date', date.today().isoformat()))
 
 
 @api.get('/attendance')

@@ -48,7 +48,7 @@ def record(sid, day, method, class_id=1, arrival_time=None):
 
 def history(args):
     where, params = [], []
-    for key, column in [('date','a.day'), ('class_id','a.class_id'), ('arrival','a.arrival'), ('department','s.department'), ('semester','s.semester')]:
+    for key, column in [('student_id','a.student_id'), ('date','a.day'), ('class_id','a.class_id'), ('arrival','a.arrival'), ('department','s.department'), ('semester','s.semester')]:
         if args.get(key):
             where.append(column + '=?')
             params.append(args[key])
@@ -83,3 +83,12 @@ def stats():
         series[mode] = points[::-1]
     return dict(classes=[dict(r) for r in db().execute("SELECT * FROM classes ORDER BY id")], total=total, present=present, absent=total-present, rate=round(100*present/total,1) if total else 0,
                 series=series, date=today.isoformat())
+
+
+def missing_checkins(day):
+    day = checked_day(day)
+    rows = db().execute("""SELECT s.name,s.roll,s.department,s.semester FROM students s
+                           WHERE s.joined <= ? AND NOT EXISTS (
+                               SELECT 1 FROM attendance a WHERE a.student_id=s.id AND a.day=?)
+                           ORDER BY s.name COLLATE NOCASE,s.roll""", (day, day))
+    return [dict(row) for row in rows]
