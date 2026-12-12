@@ -855,7 +855,7 @@ const icon = k => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path
 document.querySelectorAll('[data-icon]').forEach(n => n.outerHTML = icon(n.dataset.icon));
 let roster=[], rows=[], summary, view='', chart, stream, cameraRun=0, pageRun=0, noteTimer;
 let enrollmentStudent = '';
-const pages=['Overview','Students','Attendance','Face scanner'];
+const pages=['Overview','Students','Attendance','Face scanner','Database'];
 const notice = msg => {$('#notice').textContent=msg; clearTimeout(noteTimer);noteTimer=setTimeout(()=>$('#notice').textContent='',4500);};
 async function api(path,method='GET',data) {
   const headers={'X-CSRF-Token':$('meta[name=csrf]').content};
@@ -891,6 +891,21 @@ function plot(mode){
  gradient.addColorStop(0,'rgba(62,163,125,.32)');gradient.addColorStop(1,'rgba(62,163,125,.015)');
  const muted=getComputedStyle(document.body).getPropertyValue('--muted');
  chart=new Chart(ctx,{type:'line',data:{labels:pts.map(p=>p.label),datasets:[{label:'Attendance (%)',data:pts.map(p=>p.rate),fill:true,backgroundColor:gradient,borderColor:'#369974',borderWidth:2.5,tension:.25,pointRadius:3}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{min:0,max:100,ticks:{color:muted,stepSize:25,callback:v=>v+'%'},grid:{color:'#879c8c30'}},x:{ticks:{color:muted},grid:{display:false}}}}});
+}
+function databasePage(){
+ const recentStudents=[...roster].sort((a,b)=>b.id-a.id).slice(0,5);
+ const studentRows=recentStudents.map(s=>`<tr><td>${person(s)}</td><td>${esc(s.department)}</td><td>${esc(s.joined)}</td></tr>`);
+ const classRows=summary.classes.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.start_time || 'Unscheduled')}</td></tr>`);
+ const studentActions=demo?'':action('add','Add student','primary')+' '+action('import','Import CSV / Excel');
+ const classAction=demo?'':action('newclass','Add class');
+ const attendanceAction=demo?'':action('manual','Add check-in');
+ $('#content').innerHTML=heading('Database',demo?'Synthetic records · read-only':'Records are saved in SQLite on this Mac.')+
+   `<section class="cardx mb-3"><div class="panel-head"><h2>Students (${roster.length})</h2><div>${studentActions}</div></div>
+   <p class="sub">Latest registrations</p>${table(['Student','Department','Registered on'],studentRows,'No students registered yet.')}</section>
+   <section class="cardx mb-3"><div class="panel-head"><h2>Classes (${classRows.length})</h2>${classAction}</div>
+   ${table(['Class','Start time'],classRows,'No classes saved.')}</section>
+   <section class="cardx"><div class="panel-head"><h2>Attendance (${rows.length})</h2>${attendanceAction}</div>
+   <p class="sub">Latest check-ins</p>${attendanceTable(rows.slice(0,5))}</section>`;
 }
 function directory(){
  $('#content').innerHTML=heading('Students','Manage registration, consent and enrollment.',demo?'':action('import','Import students')+' '+action('add','＋ Register student','primary'))+'<section class="cardx"><label>Find a student<input id="search" placeholder="Name or roll number"></label><div id="results"></div></section>';
@@ -1089,9 +1104,9 @@ async function render(){
  $('#crumb').textContent=view;document.querySelectorAll('[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===view));
  $('#content').innerHTML='<div class="loading">Loading workspace…</div>';
  try{
- const data=await Promise.all([api('dashboard'),api('students'),view==='Overview'||view==='Attendance'?api('attendance'):Promise.resolve([])]);
+ const data=await Promise.all([api('dashboard'),api('students'),['Overview','Attendance','Database'].includes(view)?api('attendance'):Promise.resolve([])]);
  if(id!==pageRun)return;[summary,roster,rows]=data;
- ({Overview:overview,Students:directory,Attendance:historyPage,'Face scanner':scanner})[view]();
+ ({Overview:overview,Students:directory,Database:databasePage,Attendance:historyPage,'Face scanner':scanner})[view]();
  }catch(err){if(id===pageRun)$('#content').textContent=err.message;}
 }
 document.addEventListener('click',async e=>{
@@ -1203,7 +1218,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 """,
 
 'templates/index.html': """{% extends 'base.html' %}{% block content %}
-<div class="shell"><aside><div class="brand"><b class="brand-icon">⌗</b>FaceTrack <small>AI</small></div><p class="nav-label">WORKSPACE</p><nav aria-label="Workspace"><button data-page="Overview"><i data-icon="grid"></i>Overview</button><button data-page="Students"><i data-icon="users"></i>Students</button><button data-page="Attendance"><i data-icon="calendar"></i>Attendance</button><button data-page="Face scanner"><i data-icon="scan"></i>Face scanner</button></nav><div class="side-foot"><button id="theme"><i data-icon="moon"></i>Toggle theme</button>{% if not demo %}<button data-action="password">Change password</button><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button><i data-icon="exit"></i>Sign out</button></form>{% endif %}<div class="account"><span class="avatar">{{ ('D' if demo else session.username[:1])|upper }}</span><div><strong>{{ 'Demo workspace' if demo else session.username }}</strong><small>{{ 'Read-only access' if demo else 'Administrator' }}</small></div></div></div></aside>
+<div class="shell"><aside><div class="brand"><b class="brand-icon">⌗</b>FaceTrack <small>AI</small></div><p class="nav-label">WORKSPACE</p><nav aria-label="Workspace"><button data-page="Overview"><i data-icon="grid"></i>Overview</button><button data-page="Students"><i data-icon="users"></i>Students</button><button data-page="Attendance"><i data-icon="calendar"></i>Attendance</button><button data-page="Face scanner"><i data-icon="scan"></i>Face scanner</button><button data-page="Database"><i data-icon="grid"></i>Database</button></nav><div class="side-foot"><button id="theme"><i data-icon="moon"></i>Toggle theme</button>{% if not demo %}<button data-action="password">Change password</button><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button><i data-icon="exit"></i>Sign out</button></form>{% endif %}<div class="account"><span class="avatar">{{ ('D' if demo else session.username[:1])|upper }}</span><div><strong>{{ 'Demo workspace' if demo else session.username }}</strong><small>{{ 'Read-only access' if demo else 'Administrator' }}</small></div></div></div></aside>
 <main><header><span>Workspace <b>/</b> <strong id="crumb">Overview</strong></span><span class="live"><em></em>{{ 'Synthetic demo' if demo else 'Local workspace' }}</span></header><div id="content"></div></main></div>
 <dialog id="dialog"><div class="dialog-head"><h2 id="modal-title"></h2><button id="dismiss" aria-label="Close">×</button></div><div id="modal-body"></div></dialog><div id="notice" role="status"></div>
 <script defer src="/static/vendor/chart.umd.js"></script><script defer src="/static/js/app.js"></script>
